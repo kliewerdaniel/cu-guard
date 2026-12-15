@@ -61,3 +61,6 @@ Restart Hermes so the tools (`mcp_cu_*`) load into a session.
 - Text-entry verification for web content is inherently limited (AX is not proof for rendered DOM); the server reports `unverifiable` rather than guessing — use the browser's own tooling/DOM access for web forms when it matters.
 - The destructive-label heuristic is a heuristic: it catches common destructive labels, not every possible one. When unsure, `plan` and ask.
 - Voice-triggered actuation is not part of this server (Hermes STT/TTS are configured separately).
+## Blog
+
+The write-up, with the full harness embedded and replication steps: [Gating the Agent: Verified Computer Use for Hermes](https://danielkliewer.com/blog/2026-12-15-cu-guard-gated-computer-use) (published 2026-12-15).
