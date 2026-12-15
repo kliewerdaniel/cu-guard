@@ -62,12 +62,6 @@ class Client:
         return json.loads(text)
 
 
-def _textedit_windows(raw: DriverClient) -> list[dict]:
-        wins = raw.call("list_windows", {})
-        windows = wins.get("windows") or wins.get("structuredContent", {}).get("windows") or []
-        return [w for w in windows if w.get("app_name") == "TextEdit" and w.get("is_on_screen")]
-
-
 def _doc_window(raw: DriverClient, w: dict) -> dict | None:
     obs = raw.call("get_window_state", {"pid": w["pid"], "window_id": w["window_id"], "include_screenshot": False})
     els = (obs.get("structuredContent") or {}).get("elements") or []
@@ -93,14 +87,44 @@ def setup_editor() -> tuple[int, int]:
         docs = [w for w in _textedit_windows(raw) if _doc_window(raw, w) is not None]
         if not docs:
             raise RuntimeError("no TextEdit document window found after launch")
-        # the document created by this launch has the newest window id
-        doc = max(docs, key=lambda w: w.get("window_id") or 0)
-        try:
-            raw.call("click", {"pid": doc["pid"], "window_id": doc["window_id"],
-                               "x": doc["bounds"]["width"] / 2, "y": doc["bounds"]["height"] / 2,
-                               "delivery_mode": "foreground"})
-        except Exception:  # noqa: BLE001
-            pass
+        # Prefer an on-screen document and bring it forward; off-Space windows
+        # return an empty AX tree, so an element-indexed snapshot from one is
+        # unusable. Retry the observe until a text area actually appears.
+        def _has_textarea(w: dict) -> bool:
+            o = raw.call("get_window_state", {"pid": w["pid"], "window_id": w["window_id"], "include_screenshot": False})
+            return any(e.get("role") == "AXTextArea" for e in (o.get("structuredContent") or {}).get("elements") or [])
+
+        def _bring_on_screen(w: dict) -> None:
+            if w.get("is_on_screen", True):
+                return
+            b = w.get("bounds") or {}
+            try:
+                raw.call("set_window_frame", {"pid": w["pid"], "window_id": w["window_id"],
+                                             "x": 100, "y": 100,
+                                             "width": b.get("width") or 800, "height": b.get("height") or 600})
+            except Exception:  # noqa: BLE001
+                pass
+
+        order = sorted(docs, key=lambda w: (not w.get("is_on_screen", True), -(w.get("window_id") or 0)))
+        doc = None
+        for cand in order:
+            _bring_on_screen(cand)
+            for _ in range(12):
+                try:
+                    raw.call("click", {"pid": cand["pid"], "window_id": cand["window_id"],
+                                       "x": (cand.get("bounds") or {}).get("width", 800) / 2,
+                                       "y": (cand.get("bounds") or {}).get("height", 600) / 2,
+                                       "delivery_mode": "foreground"})
+                except Exception:  # noqa: BLE001
+                    pass
+                time.sleep(0.5)
+                if _has_textarea(cand):
+                    doc = cand
+                    break
+            if doc is not None:
+                break
+        if doc is None:
+            raise RuntimeError("no TextEdit document with an AXTextArea came to the front")
         time.sleep(0.5)
         return doc["pid"], doc["window_id"]
     finally:
@@ -123,32 +147,6 @@ def _windows_for(raw: DriverClient, pid: int) -> list[dict]:
     wins = raw.call("list_windows", {})
     windows = wins.get("windows") or wins.get("structuredContent", {}).get("windows") or []
     return [w for w in windows if w.get("pid") == pid]
-
-
-def _close_doc_without_saving(raw: DriverClient, pid: int) -> bool:
-    """Close the frontmost document window; answer any save prompt with Don't Save.
-
-    The save panel may belong to a separate helper process (Open and Save Panel
-    Service), so search every on-screen window for the button rather than the
-    document's pid.
-    """
-    try:
-        raw.call("press_key", {"pid": pid, "key": "w", "modifiers": ["cmd"], "delivery_mode": "foreground"})
-    except Exception:  # noqa: BLE001
-        pass
-    time.sleep(1.5)
-    wins = raw.call("list_windows", {})["structuredContent"]["windows"]
-    for w in wins:
-        if not w.get("is_on_screen", True):
-            continue
-        obs = raw.call("get_window_state", {"pid": w["pid"], "window_id": w["window_id"], "include_screenshot": False})
-        els = (obs.get("structuredContent") or {}).get("elements") or []
-        btn = next((e for e in els if e.get("role") == "AXButton" and "don't save" in str(e.get("label") or "").lower()), None)
-        if btn is not None:
-            raw.call("click", {"element_token": btn["element_token"], "pid": w["pid"], "window_id": w["window_id"], "delivery_mode": "foreground"})
-            time.sleep(1.0)
-            return True
-    return False
 
 
 def _close_window(raw: DriverClient, w: dict) -> bool:
