@@ -46,13 +46,13 @@ Restart Hermes so the tools (`mcp_cu_*`) load into a session.
 /opt/homebrew/bin/python3.13 test_guarded.py
 ```
 
-18/18 end-to-end: dry-run posts nothing; gated typing + read-back; stale snapshot refused; cmd+q refused without confirm / quit with confirm; fast scroll/key; watch change detection with bbox+shot; doctor proxy. The test drives a real TextEdit window and cleans up (quits it via the gated act with confirmation).
+19 checks end-to-end: dry-run posts nothing; gated typing + read-back; stale snapshot refused; cmd+q refused without confirm / quit with confirm (the server only counts a quit as verified when the window actually disappears — a Save dialog is not a quit); fast scroll/key (select-all is honestly reported unverifiable: it changes the selection, not the AX tree); watch change detection with bbox+shot; doctor proxy. The test drives a real TextEdit document, normalizes TextEdit's restored leftovers (refusing any foreign document), saves its doc before quitting, and verifies the window AND the process are gone. Run it with TextEdit otherwise idle: `python3 test_guarded.py` (Python 3.13 + Pillow).
 
 ## Design notes
 
 - **Proxy, not reimplementation:** the server spawns `cua-driver` as a child MCP client and relays observe/act calls, inheriting its TCC identity and tested AX/CGEvent code. Policy lives here, not in the driver.
 - **Freshness is structural:** the server tracks the current snapshot per (pid, window_id) and re-resolves or refuses stale targets, so the driver's own stale-fail-closed and the server's policy agree.
-- **Verification is structural:** every act is followed by a fresh snapshot; `ok` requires a verified read-back or a tree change. No silent success.
+- **Verification is structural:** every act is followed by a fresh snapshot; `ok` requires a verified read-back or a tree change — except quit, which is verified only by the window actually disappearing (a Save dialog or any other tree change is not a quit). No silent success.
 - **`watch` avoids stale frames:** it captures the window when it is on the current Space, else the desktop, and refuses to diff a screenshot file that wasn't freshly written (this bug was caught by the tests).
 - **Stdlib MCP:** newline-delimited JSON-RPC; logs to stderr only; driver logs to `/tmp/cu-guard/driver.log`.
 

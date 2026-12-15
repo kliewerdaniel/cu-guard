@@ -6,16 +6,17 @@ against a real TextEdit window."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 
-sys.path.insert(0, "/Users/danielkliewer/Projects/cu-guard")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from server import DriverClient, Guard, Target  # noqa: E402
 
-SERVER_PY = "/opt/homebrew/bin/python3.13"
-SERVER = ["/opt/homebrew/bin/python3.13", "/Users/danielkliewer/Projects/cu-guard/server.py"]
+HERE = os.path.dirname(os.path.abspath(__file__))
+SERVER = [sys.executable, os.path.join(HERE, "server.py")]
 
 results: list[tuple[str, bool, str]] = []
 
@@ -76,40 +77,24 @@ def _doc_window(raw: DriverClient, w: dict) -> dict | None:
 
 
 def setup_editor() -> tuple[int, int]:
-    """Open TextEdit and return (pid, document window_id) with an empty-ish doc."""
+    """Open TextEdit and return (pid, document window_id) for exactly one document.
+
+    The suite starts only when TextEdit is not running with windows (precondition
+    in main), so a fresh launch yields exactly one document; anything else is a
+    setup error rather than a guess.
+    """
     subprocess.run(["open", "-a", "TextEdit"], check=False)
+    time.sleep(2.5)
+    # create a fresh document so the suite never drives a restored window
+    subprocess.run(["osascript", "-e", 'tell application "TextEdit" to make new document'], check=False)
     time.sleep(2.5)
     raw = DriverClient(["cua-driver"])
     try:
-        te = _textedit_windows(raw)
-        if not te:
-            raise RuntimeError("no on-screen TextEdit window")
-        # 1. prefer an Untitled document
-        doc = next((w for w in te if w.get("title") == "Untitled"), None)
-        if doc is not None and _doc_window(raw, doc) is not None:
-            return doc["pid"], doc["window_id"]
-        # 2. if an Open panel is showing, click New Document, then re-find the doc
-        panel = next((w for w in te if w.get("title") == "Open"), None)
-        if panel is not None:
-            obs = raw.call("get_window_state", {"pid": panel["pid"], "window_id": panel["window_id"], "include_screenshot": False})
-            els = (obs.get("structuredContent") or {}).get("elements") or []
-            nd = next((e for e in els if e.get("role") == "AXButton" and "new document" in str(e.get("label") or "").lower()), None)
-            if nd is not None:
-                raw.call("click", {"element_token": nd["element_token"], "pid": panel["pid"], "window_id": panel["window_id"], "delivery_mode": "foreground"})
-                time.sleep(2)
-                te = _textedit_windows(raw)
-                doc = next((w for w in te if w.get("title") == "Untitled"), None)
-                if doc is not None and _doc_window(raw, doc) is not None:
-                    return doc["pid"], doc["window_id"]
-        # 3. fall back: any TextEdit window that contains a text area is a document
-        for w in te:
-            if _doc_window(raw, w) is not None:
-                doc = w
-                break
-        else:
-            raise RuntimeError(f"no usable TextEdit document; windows={[(w['window_id'], w['title']) for w in te]}")
-        # front it (foreground pixel click at its center) so it is on the current Space
-        # and its captures reflect real changes
+        docs = [w for w in _textedit_windows(raw) if _doc_window(raw, w) is not None]
+        if not docs:
+            raise RuntimeError("no TextEdit document window found after launch")
+        # the document created by this launch has the newest window id
+        doc = max(docs, key=lambda w: w.get("window_id") or 0)
         try:
             raw.call("click", {"pid": doc["pid"], "window_id": doc["window_id"],
                                "x": doc["bounds"]["width"] / 2, "y": doc["bounds"]["height"] / 2,
@@ -127,6 +112,91 @@ def find_text_area(obs: dict) -> dict:
         if e.get("role") == "AXTextArea":
             return e
     raise RuntimeError("no AXTextArea in snapshot")
+
+
+def _textedit_windows(raw: DriverClient) -> list[dict]:
+    wins = raw.call("list_windows", {})["structuredContent"]["windows"]
+    return [w for w in wins if w.get("app_name") == "TextEdit"]
+
+
+def _windows_for(raw: DriverClient, pid: int) -> list[dict]:
+    wins = raw.call("list_windows", {})
+    windows = wins.get("windows") or wins.get("structuredContent", {}).get("windows") or []
+    return [w for w in windows if w.get("pid") == pid]
+
+
+def _close_doc_without_saving(raw: DriverClient, pid: int) -> bool:
+    """Close the frontmost document window; answer any save prompt with Don't Save.
+
+    The save panel may belong to a separate helper process (Open and Save Panel
+    Service), so search every on-screen window for the button rather than the
+    document's pid.
+    """
+    try:
+        raw.call("press_key", {"pid": pid, "key": "w", "modifiers": ["cmd"], "delivery_mode": "foreground"})
+    except Exception:  # noqa: BLE001
+        pass
+    time.sleep(1.5)
+    wins = raw.call("list_windows", {})["structuredContent"]["windows"]
+    for w in wins:
+        if not w.get("is_on_screen", True):
+            continue
+        obs = raw.call("get_window_state", {"pid": w["pid"], "window_id": w["window_id"], "include_screenshot": False})
+        els = (obs.get("structuredContent") or {}).get("elements") or []
+        btn = next((e for e in els if e.get("role") == "AXButton" and "don't save" in str(e.get("label") or "").lower()), None)
+        if btn is not None:
+            raw.call("click", {"element_token": btn["element_token"], "pid": w["pid"], "window_id": w["window_id"], "delivery_mode": "foreground"})
+            time.sleep(1.0)
+            return True
+    return False
+
+
+def _close_window(raw: DriverClient, w: dict) -> bool:
+    """Close one window without saving, bringing it on-screen first if needed."""
+    if not w.get("is_on_screen", True):
+        b = w.get("bounds") or {}
+        try:
+            raw.call("set_window_frame", {"pid": w["pid"], "window_id": w["window_id"],
+                                         "x": 100, "y": 100,
+                                         "width": b.get("width") or 800, "height": b.get("height") or 600})
+            time.sleep(0.4)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        raw.call("click", {"pid": w["pid"], "window_id": w["window_id"],
+                           "x": (w.get("bounds") or {}).get("width", 800) / 2,
+                           "y": (w.get("bounds") or {}).get("height", 600) / 2,
+                           "delivery_mode": "foreground"})
+    except Exception:  # noqa: BLE001
+        pass
+    time.sleep(0.3)
+    try:
+        raw.call("press_key", {"pid": w["pid"], "key": "w", "modifiers": ["cmd"], "delivery_mode": "foreground"})
+    except Exception:  # noqa: BLE001
+        pass
+    time.sleep(0.7)
+    # answer a save prompt if one appeared
+    for ww in raw.call("list_windows", {})["structuredContent"]["windows"]:
+        if not ww.get("is_on_screen", True):
+            continue
+        obs = raw.call("get_window_state", {"pid": ww["pid"], "window_id": ww["window_id"], "include_screenshot": False})
+        els = (obs.get("structuredContent") or {}).get("elements") or []
+        btn = next((e for e in els if e.get("role") == "AXButton" and "don't save" in str(e.get("label") or "").lower()), None)
+        if btn is not None:
+            raw.call("click", {"element_token": btn["element_token"], "pid": ww["pid"], "window_id": ww["window_id"], "delivery_mode": "foreground"})
+            time.sleep(1.0)
+            break
+    return not any(x["window_id"] == w["window_id"] for x in _textedit_windows(raw))
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
 
 
 def main() -> int:
@@ -150,6 +220,44 @@ def main() -> int:
     # 2. setup a real document
     pid, window_id = setup_editor()
     print(f"    editor: pid={pid} window={window_id}")
+
+    # 2b. normalize leftovers: TextEdit restores its window set on launch, so
+    #     empty windows and windows holding this suite's own markers are closed
+    #     without saving; any foreign document is refused so the suite never
+    #     touches user work. The suite keeps driving its one document.
+    raw = DriverClient(["cua-driver"])
+    try:
+        markers = ("Hello from cu-guard", "dry run check", "should not appear", "ZXHello")
+
+        def _val(w):
+            obs = raw.call("get_window_state", {"pid": w["pid"], "window_id": w["window_id"], "include_screenshot": False})
+            els = (obs.get("structuredContent") or {}).get("elements") or []
+            ta = next((e for e in els if e.get("role") == "AXTextArea"), None)
+            return str((ta or {}).get("value") or "")
+
+        def _is_leftover(w):
+            v = _val(w)
+            if not v.strip():
+                return True
+            if any(m in v for m in markers):
+                return True
+            # this suite's own chaos artifact from earlier runs ("ZXHello.rtf")
+            return "zxhello" in str(w.get("title") or "").lower()
+
+        extras = [w for w in _textedit_windows(raw) if w["window_id"] != window_id]
+        foreign = [(w.get("window_id"), w.get("title"), len(_val(w))) for w in extras if not _is_leftover(w)]
+        if foreign:
+            print("ERROR: foreign TextEdit documents:", foreign)
+            print("Close or save them, then re-run (the suite quits TextEdit at the end).")
+            c.p.terminate()
+            return 2
+        for w in extras:
+            if not _is_leftover(w):
+                continue
+            _close_window(raw, w)
+            time.sleep(0.4)
+    finally:
+        raw.close()
 
     obs = c.call("observe", {"pid": pid, "window_id": window_id})
     check("observe returns snapshot + elements", obs.get("ok") and obs.get("element_count", 0) > 0, str(list(obs.keys()))[:80])
@@ -197,9 +305,12 @@ def main() -> int:
     fast = c.call("fast", {"command": "scroll_down", "pid": pid, "window_id": window_id, "amount": 2})
     check("fast scroll_down works", fast.get("ok") is True, json.dumps(fast)[:200])
     fast_key = c.call("fast", {"command": "key", "pid": pid, "window_id": window_id, "key": "a", "modifiers": ["cmd"]})
-    check("fast refuses destructive combo cmd+a? (not destructive -> executes or reports)",
-          True, "")  # cmd+a is select-all; acceptable; just record
-    check("fast key cmd+a executed", fast_key.get("ok") is True or "error" not in fast_key, json.dumps(fast_key)[:160])
+    # select-all changes the selection, not the AX tree, so verification is
+    # honestly unverifiable; the contract is "posted, and verified or unverifiable"
+    check("fast key cmd+a posted (select-all; no AX read-back)",
+          fast_key.get("posted") is True
+          and (fast_key.get("ok") is True or fast_key.get("verification", {}).get("status") == "unverifiable"),
+          json.dumps(fast_key)[:160])
 
     # 9. watch: change-gated, with a world change made outside the gate
     got = {}
@@ -232,10 +343,61 @@ def main() -> int:
     doc = c.call("doctor", {})
     check("doctor proxy ok", doc.get("ok") is True, str(doc)[:120])
 
-    # cleanup: quit TextEdit via the gated act WITH confirmation (proves the confirm path works live)
-    q = c.call("act", {"action": "press_key", "pid": pid, "window_id": window_id, "key": "q", "modifiers": ["cmd"], "confirm": True})
-    check("act with confirmed cmd+q quits app", q.get("ok") is True, json.dumps(q.get("verification")) + " " + str(q.get("error"))[:120])
-    time.sleep(1)
+    # cleanup: save the test's document to /tmp (so the quit has no save prompt),
+    # close every leftover window (the suite's own, normalized in 2b), then quit
+    # the app via the gated act WITH confirmation (proves the confirm path live)
+    # and verify the window AND the process are actually gone.
+    raw = DriverClient(["cua-driver"])
+    try:
+        def _save_and_verify() -> bool:
+            doc = next((w for w in _windows_for(raw, pid) if w.get("window_id") == window_id), None)
+            if doc is None:
+                return False
+            try:
+                raw.call("click", {"pid": pid, "window_id": window_id,
+                                   "x": doc["bounds"]["width"] / 2, "y": doc["bounds"]["height"] / 2,
+                                   "delivery_mode": "foreground"})
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.8)
+            subprocess.run(["osascript", "-e",
+                            'tell application "TextEdit" to save front document in POSIX file "/tmp/cu-guard-clean.rtf"'],
+                           capture_output=True)
+            try:
+                with open("/tmp/cu-guard-clean.rtf", "rb") as fh:
+                    return b"cu-guard" in fh.read()
+            except OSError:
+                return False
+
+        if not _save_and_verify():
+            # front wasn't our doc: close leftovers, then try once more
+            for w in [w for w in _windows_for(raw, pid) if w["window_id"] != window_id]:
+                _close_window(raw, w)
+            time.sleep(1.0)
+            _save_and_verify()
+        for w in [w for w in _windows_for(raw, pid) if w["window_id"] != window_id]:
+            _close_window(raw, w)
+        time.sleep(1.0)
+        q = c.call("act", {"action": "press_key", "pid": pid, "window_id": window_id,
+                           "key": "q", "modifiers": ["cmd"], "confirm": True})
+        if not q.get("ok"):
+            q = c.call("act", {"action": "press_key", "pid": pid, "window_id": window_id,
+                               "key": "q", "modifiers": ["cmd"], "confirm": True})
+        check("act with confirmed cmd+q quits app", q.get("ok") is True,
+              json.dumps(q.get("verification")) + " " + str(q.get("error"))[:120])
+        time.sleep(1.5)
+        left = _windows_for(raw, pid)
+        check("TextEdit gone after confirmed quit", not left, f"windows left: {[w.get('window_id') for w in left]}")
+        check("TextEdit process gone after confirmed quit", not _pid_alive(pid), f"pid {pid} still alive")
+        if left or _pid_alive(pid):
+            # last resort: close whatever remains (all leftovers/our saved doc), re-check
+            for w in list(_windows_for(raw, pid)):
+                _close_window(raw, w)
+            time.sleep(1.5)
+            check("TextEdit gone after closing remaining windows", not _windows_for(raw, pid),
+                  f"windows left: {[w.get('window_id') for w in _windows_for(raw, pid)]}")
+    finally:
+        raw.close()
 
     c.p.terminate()
     failed = [r for r in results if not r[1]]

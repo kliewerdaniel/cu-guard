@@ -361,6 +361,28 @@ class Guard:
 
     def _verify(self, pid: int, window_id: int, action: str, args: dict, pre_sig: str, escalate: bool) -> dict:
         """Fresh-snapshot verification. Returns {status, evidence, snapshot_id}."""
+        # Quit (cmd+q) is verified only by the window actually disappearing.
+        # A Save dialog or any other tree change must not count as a quit.
+        if (action == "press_key"
+                and str(args.get("key") or "").lower() == "q"
+                and "cmd" in [str(m).lower() for m in (args.get("modifiers") or [])]):
+            gone = False
+            for _ in range(6):
+                try:
+                    wins = self.driver.call("list_windows", {"pid": pid})
+                    wl = wins.get("windows") or (wins.get("structuredContent") or {}).get("windows") or []
+                    alive = any(w.get("pid") == pid for w in wl)
+                except Exception:  # noqa: BLE001
+                    alive = True
+                if not alive:
+                    gone = True
+                    break
+                time.sleep(0.5)
+            if gone:
+                return {"status": "verified", "evidence": "window gone after cmd+q", "snapshot_id": None}
+            return {"status": "unverifiable",
+                    "evidence": "app still running after cmd+q (save prompt or window present)",
+                    "snapshot_id": None}
         for attempt in range(2 if escalate else 1):
             try:
                 obs = self.observe(pid, window_id)
